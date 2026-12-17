@@ -1,17 +1,19 @@
-"""Sofa Fluff Denial — pairwise image judge entry.
+#!/usr/bin/env python3
+"""Sofa Fluff Denial entry.
 
-Writes the finished 1024x1024 editorial-cartoon picture (a golden
-retriever sitting proudly amid exploded sofa-cushion fluff, wearing a
-fluff wig and moustache, caption: "What cushion?") to
-/output/entry.png, as the competition gate requires.
+Ships one original 1024x1024 picture (assets/entry.png): a golden
+retriever sitting proudly amid exploded sofa cushion fluff, fluff
+wig and moustache in place, captioned "What cushion?" -- pretending
+it never touched the cushion.
 
-The picture ships with the repository as assets/entry.png; this
-program validates it against the gate (whole PNG, 1024x1024, at most
-1 MiB) and copies it to the output path. Standard library only, no
-network, deterministic.
+The program validates the picture against the competition gate
+(whole PNG, exactly 1024x1024, at most 1 MiB) and writes it to
+/output/entry.png, world-readable (mode 0644) so the grader can
+read it back. The write is atomic and the final mode and bytes are
+verified before exit: a previous entry was rejected because the
+output landed mode 0600 under a restrictive umask, so the chmod is
+explicit, applied twice, and checked -- never left to the umask.
 """
-
-from __future__ import annotations
 
 import binascii
 import hashlib
@@ -19,106 +21,126 @@ import os
 import struct
 import sys
 import tempfile
-from pathlib import Path
 
-OUTPUT_PATH = Path("/output/entry.png")
-ASSET_RELATIVE = Path("assets") / "entry.png"
-MAX_BYTES = 1_048_576  # 1 MiB gate
-EXPECTED_SIZE = (1024, 1024)
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+EXPECTED_WIDTH = 1024
+EXPECTED_HEIGHT = 1024
+MAX_BYTES = 1024 * 1024  # 1 MiB gate cap
+OUTPUT_MODE = 0o644
 
 
-def find_asset() -> Path:
-    """Locate the shipped picture relative to this file, then the cwd."""
-    candidates = [
-        Path(__file__).resolve().parent / ASSET_RELATIVE,
-        Path.cwd() / ASSET_RELATIVE,
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(f"shipped picture not found; looked in {candidates}")
+def fail(message):
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(1)
 
 
-def png_dimensions(data: bytes) -> tuple[int, int]:
-    """Validate the whole PNG and return its (width, height).
+def read_picture(path):
+    if not os.path.isfile(path):
+        fail(f"picture not found: {path}")
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if not data:
+        fail("picture is empty")
+    if len(data) > MAX_BYTES:
+        fail(f"picture is {len(data)} bytes, over the {MAX_BYTES}-byte cap")
+    return data
 
-    Walks every chunk, checking lengths and CRCs, so a truncated or
-    corrupted asset fails here instead of at the sealed gate. The walk
-    must end exactly at IEND with no trailing bytes.
-    """
-    if len(data) < 24 or not data.startswith(PNG_SIGNATURE):
-        raise ValueError("asset is not a PNG file")
+
+def check_png(data):
+    """Walk every chunk: CRCs must match, IHDR must be 1024x1024,
+    and the file must end exactly at IEND (a whole PNG, no tail)."""
+    if len(data) < 8 or not data.startswith(PNG_SIGNATURE):
+        fail("picture does not start with a PNG signature")
     offset = len(PNG_SIGNATURE)
-    size: tuple[int, int] | None = None
+    width = height = None
     seen_iend = False
     while offset < len(data):
         if offset + 12 > len(data):
-            raise ValueError("asset PNG ends inside a chunk header")
-        (length,) = struct.unpack(">I", data[offset : offset + 4])
-        chunk_type = data[offset + 4 : offset + 8]
-        chunk_end = offset + 12 + length
-        if chunk_end > len(data):
-            raise ValueError(f"asset PNG chunk {chunk_type!r} overruns the file")
-        payload = data[offset + 8 : offset + 8 + length]
-        (stored_crc,) = struct.unpack(">I", data[offset + 8 + length : chunk_end])
-        actual_crc = binascii.crc32(chunk_type + payload) & 0xFFFFFFFF
-        if actual_crc != stored_crc:
-            raise ValueError(f"asset PNG chunk {chunk_type!r} has a bad CRC")
-        if size is None:
+            fail("truncated PNG chunk header")
+        length = struct.unpack(">I", data[offset:offset + 4])[0]
+        chunk_type = data[offset + 4:offset + 8]
+        chunk_end = offset + 8 + length
+        if chunk_end + 4 > len(data):
+            fail(f"truncated PNG chunk {chunk_type!r}")
+        stored_crc = struct.unpack(">I", data[chunk_end:chunk_end + 4])[0]
+        actual_crc = binascii.crc32(data[offset + 4:chunk_end]) & 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            fail(f"CRC mismatch in PNG chunk {chunk_type!r}")
+        if width is None:
             if chunk_type != b"IHDR" or length != 13:
-                raise ValueError("asset PNG does not start with a 13-byte IHDR")
-            size = struct.unpack(">II", payload[:8])
+                fail("first PNG chunk is not a 13-byte IHDR")
+            width, height = struct.unpack(">II", data[offset + 8:offset + 16])
+        offset = chunk_end + 4
         if chunk_type == b"IEND":
             seen_iend = True
-            offset = chunk_end
             break
-        offset = chunk_end
-    if size is None or not seen_iend:
-        raise ValueError("asset PNG has no IHDR/IEND pair")
+    if not seen_iend:
+        fail("PNG has no IEND chunk")
     if offset != len(data):
-        raise ValueError("asset PNG has trailing bytes after IEND")
-    return size
+        fail(f"{len(data) - offset} trailing bytes after IEND")
+    if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
+        fail(f"picture is {width}x{height}, need {EXPECTED_WIDTH}x{EXPECTED_HEIGHT}")
+    return width, height
 
 
-def write_atomically(output: Path, data: bytes) -> None:
-    """Write via a temp file in the same directory, then rename.
+def choose_output_dir():
+    # The grader provides /output; locally fall back to ./output so a
+    # plain `python3 main.py` run can be inspected afterwards.
+    for candidate in ("/output", os.path.join(os.getcwd(), "output")):
+        try:
+            os.makedirs(candidate, exist_ok=True)
+        except OSError:
+            continue
+        if os.access(candidate, os.W_OK):
+            return candidate
+    fail("no writable output directory (/output or ./output)")
 
-    The gate never sees a half-written entry.png, and the written
-    bytes are re-read and hash-checked against the validated asset.
-    """
-    output.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=output.parent, prefix=".entry-", suffix=".tmp")
+
+def write_output(output_path, data):
+    """Atomically place data at output_path with mode exactly 0644."""
+    output_dir = os.path.dirname(output_path)
+    fd, temp_path = tempfile.mkstemp(dir=output_dir, prefix=".entry-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
-        os.replace(tmp_name, output)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # mkstemp creates mode 0600; fix it before the rename so the
+        # file is never visible to the grader unreadable, then fix
+        # it again after the rename and verify, whatever the umask.
+        os.chmod(temp_path, OUTPUT_MODE)
+        os.replace(temp_path, output_path)
     except BaseException:
         try:
-            os.unlink(tmp_name)
+            os.unlink(temp_path)
         except OSError:
             pass
         raise
-    written = output.read_bytes()
+    os.chmod(output_path, OUTPUT_MODE)
+
+
+def verify_output(output_path, data):
+    mode = os.stat(output_path).st_mode & 0o7777
+    if mode != OUTPUT_MODE:
+        fail(f"output mode is {mode:04o}, need 0644")
+    with open(output_path, "rb") as handle:
+        written = handle.read()
     if hashlib.sha256(written).digest() != hashlib.sha256(data).digest():
-        raise ValueError("written entry.png does not match the validated asset")
+        fail("output bytes differ from the shipped picture")
 
 
-def main() -> int:
-    asset = find_asset()
-    data = asset.read_bytes()
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    picture_path = os.path.join(here, "assets", "entry.png")
+    data = read_picture(picture_path)
+    width, height = check_png(data)
 
-    if len(data) > MAX_BYTES:
-        raise ValueError(f"asset is {len(data)} bytes, over the 1 MiB gate")
-    size = png_dimensions(data)
-    if size != EXPECTED_SIZE:
-        raise ValueError(f"asset is {size[0]}x{size[1]}, expected 1024x1024")
+    output_path = os.path.join(choose_output_dir(), "entry.png")
+    write_output(output_path, data)
+    verify_output(output_path, data)
 
-    output = Path(os.environ.get("ENTRY_OUTPUT", OUTPUT_PATH))
-    write_atomically(output, data)
-    print(f"wrote {output} ({len(data)} bytes, {size[0]}x{size[1]})")
-    return 0
+    print(f"wrote {output_path}: {width}x{height} PNG, {len(data)} bytes, mode 0644")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()
